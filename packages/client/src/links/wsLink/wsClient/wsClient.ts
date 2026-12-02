@@ -22,7 +22,7 @@ import { jsonEncoder } from './encoder';
 import type { WebSocketClientOptions } from './options';
 import { exponentialBackoff, keepAliveDefaults, lazyDefaults } from './options';
 import type { TCallbacks } from './requestManager';
-import { RequestManager } from './requestManager';
+import { RequestManager, type Request } from './requestManager';
 import {
   callUserCallback,
   ResettableTimeout,
@@ -117,6 +117,19 @@ export class WsClient {
   private readonly lazyMode: boolean;
   private readonly encoder: Encoder;
   private readonly closeOnPongTimeout = new WeakMap<WebSocket, () => void>();
+  /**
+   * The connection generation of each socket, assigned when its listeners are
+   * attached. A frame is validated together with the id of the request it
+   * matches: the request records the generation of the socket it is bound to,
+   * so a late frame from a previous generation can't reach a request a newer
+   * connection owns under the same id.
+   */
+  private readonly socketGenerations = new WeakMap<WebSocket, number>();
+  private nextSocketGeneration = 0;
+
+  private generationOf(ws: WebSocket | null | undefined) {
+    return ws ? (this.socketGenerations.get(ws) ?? 0) : 0;
+  }
 
   constructor(opts: WebSocketClientOptions) {
     this.encoder = opts.experimental_encoder ?? jsonEncoder;
@@ -548,6 +561,7 @@ export class WsClient {
     }
 
     const ws = this.activeConnection.ws;
+    const generation = this.generationOf(ws);
     const subscriptions = this.requestManager
       .getPendingRequests()
       .filter(
@@ -565,6 +579,7 @@ export class WsClient {
         } else {
           // Its socket was lost, so it starts again.
           this.started.delete(request.message);
+          request.generation = generation;
           request.ws = ws;
           request.successor = null;
         }
@@ -579,13 +594,9 @@ export class WsClient {
    * apart from events without ids, and closes that socket once everything it
    * sent before the stop has arrived and nothing else is left on it.
    */
-  private confirmMove(request: {
-    message: TRPCClientOutgoingMessage;
-    ws: WebSocket | null;
-    successor: WebSocket | null;
-    movedFrom: Set<WebSocket>;
-  }) {
+  private confirmMove(request: Request) {
     const previous = request.ws;
+    request.generation = this.generationOf(request.successor);
     request.ws = request.successor;
     request.successor = null;
     if (previous && this.stopSubscription(request.message.id, previous)) {
@@ -669,6 +680,11 @@ export class WsClient {
   }
 
   private setupWebSocketListeners(ws: WebSocket) {
+    // Each socket incarnation gets its own generation. Frames carry it via
+    // the WeakMap lookup in `handleResponseMessage`, and requests are stamped
+    // with it when sent, so id matches are checked together with the era.
+    this.socketGenerations.set(ws, ++this.nextSocketGeneration);
+
     // A socket from a reconnect that `close()` abandoned says nothing about
     // the connection the client now uses.
     if (ws === this.activeConnection.ws || ws === this.nextConnection?.ws) {
@@ -710,6 +726,7 @@ export class WsClient {
       const lost = this.failPendingRequests(ws, cause).filter((request) => {
         if (!request.successor) return true;
         // Its new socket has it already.
+        request.generation = this.generationOf(request.successor);
         request.ws = request.successor;
         request.successor = null;
         return false;
@@ -886,6 +903,8 @@ export class WsClient {
       this.requestManager.getPendingRequest(message.id) ??
       this.requestManager.getDrainingRequest(message.id);
     if (!request) return;
+    // The frame's connection generation, paired with the id above.
+    const generation = this.generationOf(ws);
     const result = 'result' in message ? message.result : null;
     if (request.successor === ws) {
       this.confirmMove(request);
@@ -901,6 +920,12 @@ export class WsClient {
           callUserCallback(() => request.callbacks.next(message));
         }
       }
+      return;
+    } else if (request.generation !== 0 && request.generation !== generation) {
+      // The id matches but the frame comes from a different connection
+      // generation than the request is bound to, e.g. a late frame from a
+      // previous socket for an id a re-sent request now owns. The socket-role
+      // branches above handle intentional moves; anything else is stale.
       return;
     }
     // The subscriber doesn't see a move, even one its old socket didn't
@@ -1008,7 +1033,10 @@ export class WsClient {
         return;
       }
 
-      const requests = this.requestManager.flush(this.activeConnection.ws);
+      const requests = this.requestManager.flush(
+        this.activeConnection.ws,
+        this.generationOf(this.activeConnection.ws),
+      );
       try {
         this.send(requests.map((request) => request.message));
       } catch (err) {

@@ -20,10 +20,19 @@ type MessageIdLike = string | number | null;
  * Combines the network message, a utility promise (`end`) that mirrors the lifecycle
  * handled by `callbacks`, and a set of state monitoring callbacks.
  */
-interface Request {
+export interface Request {
   message: TRPCClientOutgoingMessage;
   end: Promise<void>;
   callbacks: TCallbacks;
+  /**
+   * The connection generation the request is currently bound to for its
+   * direct frames, matching the generation stamped on the socket it was sent
+   * on by `WsClient`. `0` while it is outgoing and has not been sent.
+   * Responses are validated together with the frame's generation, so a late
+   * frame from an older generation can never reach a request a newer
+   * connection owns under the same id.
+   */
+  generation: number;
   /**
    * The socket the request was sent on, or `null` while it's outgoing.
    */
@@ -98,6 +107,7 @@ export class RequestManager {
       id: String(message.id),
       message,
       end,
+      generation: 0,
       ws: null,
       successor: null,
       overlapEventIds: null,
@@ -157,13 +167,16 @@ export class RequestManager {
    * (e.g., sending them over the network) after this method is called.
    *
    * @param ws - The socket the requests are sent on.
+   * @param generation - The connection generation of `ws`, used together with
+   *   the request id when matching incoming frames.
    * @returns The list of requests that were transitioned to the pending state.
    */
-  public flush(ws: WebSocket | null = null) {
+  public flush(ws: WebSocket | null = null, generation: number = 0) {
     const requests = this.outgoingRequests;
     this.outgoingRequests = [];
 
     for (const request of requests) {
+      request.generation = generation;
       request.ws = ws;
       request.successor = null;
       request.movedFrom = new Set();
@@ -191,6 +204,7 @@ export class RequestManager {
     this.outgoingRequests.push({
       ...request,
       id: String(id),
+      generation: 0,
       ws: null,
       successor: null,
       overlapEventIds: null,
