@@ -2,7 +2,12 @@
 import { getEventListeners } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { testServerAndClientResource } from '../__tests__/testClientResource';
-import { createTRPCUntypedClient, httpBatchLink, httpLink } from '@trpc/client';
+import {
+  createTRPCUntypedClient,
+  httpBatchLink,
+  httpLink,
+  TRPCClientError,
+} from '@trpc/client';
 import { initTRPC, TRPCError } from '@trpc/server';
 import { createDeferred } from '@trpc/server/unstable-core-do-not-import';
 import { describe, expect, test, vi } from 'vitest';
@@ -213,27 +218,31 @@ test.each([false, true])(
     const firstRequest = client.query('value', undefined, {
       signal: first.signal,
     });
-    const firstResult = cancelRemaining
-      ? expect(firstRequest).rejects.toBeInstanceOf(Error)
-      : expect(firstRequest).resolves.toBe('ok');
     const secondRequest = client.query('value', undefined, {
       signal: second.signal,
     });
-    const secondResult = cancelRemaining
-      ? expect(secondRequest).rejects.toBeInstanceOf(Error)
-      : expect(secondRequest).resolves.toBe('ok');
     const fetchSignal = await reading.promise;
     first.abort();
+    // Cancelling one member only terminates that call: the shared batch
+    // request stays alive for the other member.
     expect(fetchSignal.aborted).toBe(false);
     if (cancelRemaining) {
       second.abort();
       expect(fetchSignal.aborted).toBe(true);
       body.reject(new Error('Batch aborted'));
+      await expect(firstRequest).rejects.toBeInstanceOf(Error);
+      await expect(secondRequest).rejects.toBeInstanceOf(Error);
     } else {
       body.resolve([{ result: { data: 'ok' } }, { result: { data: 'ok' } }]);
+      // The cancelled call settles with an abort error even though the batch
+      // later succeeds; its sibling still receives its own result.
+      const firstError = await firstRequest.catch((error) => error);
+      expect(firstError).toBeInstanceOf(TRPCClientError);
+      expect((firstError as { cause?: { name?: string } }).cause?.name).toBe(
+        'AbortError',
+      );
+      await expect(secondRequest).resolves.toBe('ok');
     }
-    await firstResult;
-    await secondResult;
     for (const controller of controllers) {
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     }

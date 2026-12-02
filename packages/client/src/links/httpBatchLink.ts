@@ -5,11 +5,13 @@ import type { BatchLoader } from '../internals/dataLoader';
 import { dataLoader } from '../internals/dataLoader';
 import {
   allAbortSignals,
+  abortSignalToPromise,
   raceAbortSignalsWithCleanup,
 } from '../internals/signals';
 import type { NonEmptyArray } from '../internals/types';
 import { TRPCClientError } from '../TRPCClientError';
 import type { HTTPBatchLinkOptions } from './HTTPBatchLinkOptions';
+import { correlateBatchJSON } from './internals/batchDispatch';
 import type { HTTPResult } from './internals/httpUtils';
 import {
   getUrl,
@@ -84,9 +86,11 @@ export function httpBatchLink<TRouter extends AnyRouter>(
             },
             signal,
           });
-          const resJSON = Array.isArray(res.json)
-            ? res.json
-            : batchOps.map(() => res.json);
+          // Route each entry to its call: by `id` when the response is
+          // id-addressed, otherwise by the positional batch contract. The
+          // returned list is aligned with `batchOps` and never leaves a call
+          // without a settled result.
+          const resJSON = correlateBatchJSON(batchOps, res.json);
           const result = resJSON.map((item) => ({
             meta: res.meta,
             json: item,
@@ -114,14 +118,22 @@ export function httpBatchLink<TRouter extends AnyRouter>(
           ac.signal,
         );
         const loader = loaders[op.type];
-        const promise = loader.load({
+        const loaderPromise = loader.load({
           ...op,
           signal,
         });
 
         let isDone = false;
         let _res = undefined as HTTPResult | undefined;
-        promise
+        // Aborting this call settles only this call. The shared batch request
+        // merges every item's signal (`allAbortSignals`) and aborts only once
+        // all of them are gone, so one cancellation never cancels the other
+        // calls or their results.
+        const settled = Promise.race([
+          loaderPromise,
+          abortSignalToPromise(signal),
+        ]);
+        settled
           .then((res) => {
             isDone = true;
             _res = res;
