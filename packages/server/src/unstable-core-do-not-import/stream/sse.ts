@@ -7,6 +7,7 @@ import type { EventSourceLike } from './sse.types';
 import type { inferTrackedOutput } from './tracked';
 import { isTrackedEnvelope } from './tracked';
 import { takeWithGrace } from './utils/asyncIterable';
+import { wrapStreamCancel } from './utils/cancellation';
 import { makeAsyncResource } from './utils/disposable';
 import { readableStreamFrom } from './utils/readableStreamFrom';
 import {
@@ -93,6 +94,10 @@ export function sseStreamProducer<TValue = unknown>(
 ) {
   const { serialize = identity } = opts;
 
+  // Aborted when the response body is cancelled, so the generator pipeline
+  // and its ping timer tear down immediately instead of running on.
+  const cancelController = new AbortController();
+
   const ping: Required<SSEPingOptions> = {
     enabled: opts.ping?.enabled ?? false,
     intervalMs: opts.ping?.intervalMs ?? 1000,
@@ -127,7 +132,7 @@ export function sseStreamProducer<TValue = unknown>(
     }
 
     if (ping.enabled && ping.intervalMs !== Infinity && ping.intervalMs > 0) {
-      iterable = withPing(iterable, ping.intervalMs);
+      iterable = withPing(iterable, ping.intervalMs, cancelController.signal);
     }
 
     // We need those declarations outside the loop for garbage collection reasons. If they were
@@ -204,7 +209,7 @@ export function sseStreamProducer<TValue = unknown>(
 
   const stream = readableStreamFrom(generatorWithErrorHandling());
 
-  return stream
+  const body = stream
     .pipeThrough(
       new TransformStream({
         transform(chunk, controller: TransformStreamDefaultController<string>) {
@@ -225,6 +230,8 @@ export function sseStreamProducer<TValue = unknown>(
       }),
     )
     .pipeThrough(new TextEncoderStream());
+
+  return wrapStreamCancel(body, cancelController);
 }
 
 interface ConsumerStreamResultBase<TConfig extends ConsumerConfig> {
@@ -324,19 +331,81 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
 
   const createStream = () => {
     let removeAbortListener: () => void = noop;
+    /**
+     * Set once any terminal path has run (abort, `return`, a closed error,
+     * malformed JSON, or the reader being cancelled). Every terminal trigger
+     * funnels through `terminate`, so a second termination can neither throw
+     * from closing an already-closed controller nor deliver a second event.
+     */
+    let terminated = false;
     const stream = new ReadableStream<ConsumerStreamResult<TConfig>>({
       async start(controller) {
         const [url, init] = await Promise.all([opts.url(), opts.init()]);
+
         const eventSource = (_es = new opts.EventSource(
           url,
           init,
         ) as InstanceType<TConfig['EventSource']>);
+
+        // The reader may have been cancelled while `url()`/`init()` resolved.
+        if (terminated) {
+          eventSource.close();
+          _es = null;
+          return;
+        }
 
         controller.enqueue({
           type: 'connecting',
           eventSource: _es,
           event: null,
         });
+
+        const enqueue = (value: ConsumerStreamResult<TConfig>) => {
+          if (terminated) {
+            return;
+          }
+          try {
+            controller.enqueue(value);
+          } catch {
+            // The controller was settled out-of-band; release the source.
+            terminate('close');
+          }
+        };
+
+        /**
+         * Settles the stream exactly once: releases the EventSource and the
+         * abort listener, then closes or errors the controller.
+         */
+        const terminate = (outcome: 'close' | 'error', reason?: unknown) => {
+          if (terminated) {
+            return;
+          }
+          terminated = true;
+
+          removeAbortListener();
+          try {
+            eventSource.close();
+          } catch {
+            // the EventSource may already be closed
+          }
+          if (_es === eventSource) {
+            _es = null;
+          }
+
+          if (outcome === 'close') {
+            try {
+              controller.close();
+            } catch {
+              // controller already closed or errored
+            }
+          } else {
+            try {
+              controller.error(reason);
+            } catch {
+              // controller already closed or errored
+            }
+          }
+        };
 
         const addMessageListener = (
           event: string,
@@ -346,8 +415,7 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
             try {
               listener(msg as EventSourceLike.MessageEvent);
             } catch (cause) {
-              eventSource.close();
-              controller.error(cause);
+              terminate('error', cause);
             }
           });
         };
@@ -356,7 +424,7 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
           const options: SSEClientOptions = JSON.parse(msg.data);
 
           clientOptions = options;
-          controller.enqueue({
+          enqueue({
             type: 'connected',
             options,
             eventSource,
@@ -364,28 +432,26 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
         });
 
         addMessageListener(SERIALIZED_ERROR_EVENT, (msg) => {
-          controller.enqueue({
+          enqueue({
             type: 'serialized-error',
             error: deserialize(JSON.parse(msg.data)),
             eventSource,
           });
         });
         eventSource.addEventListener(PING_EVENT, () => {
-          controller.enqueue({
+          enqueue({
             type: 'ping',
             eventSource,
           });
         });
         eventSource.addEventListener(RETURN_EVENT, () => {
-          eventSource.close();
-          controller.close();
-          _es = null;
+          terminate('close');
         });
         eventSource.addEventListener('error', (event) => {
           if (eventSource.readyState === eventSource.CLOSED) {
-            controller.error(event);
+            terminate('error', event);
           } else {
-            controller.enqueue({
+            enqueue({
               type: 'connecting',
               eventSource,
               event,
@@ -404,7 +470,7 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
           if (msg.lastEventId) {
             def.id = msg.lastEventId;
           }
-          controller.enqueue({
+          enqueue({
             type: 'data',
             data: def as inferTrackedOutput<TConfig['data']>,
             eventSource,
@@ -412,12 +478,9 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
         });
 
         const onAbort = () => {
-          try {
-            eventSource.close();
-            controller.close();
-          } catch {
-            // ignore errors in case the controller is already closed
-          }
+          // Abort is a clean stop: the iteration ends with `done`, never an
+          // abort error (see https://github.com/trpc/trpc/pull/6349).
+          terminate('close');
         };
         if (signal.aborted) {
           onAbort();
@@ -428,8 +491,13 @@ export function sseStreamConsumer<TConfig extends ConsumerConfig>(
         }
       },
       cancel() {
-        _es?.close();
+        // The consumer's resource was disposed (iterator returned or the
+        // stream reader cancelled): release the EventSource and signal
+        // listener. The stream runtime settles pending reads itself.
+        terminated = true;
         removeAbortListener();
+        _es?.close();
+        _es = null;
       },
     });
     return { stream, removeAbortListener: () => removeAbortListener() };

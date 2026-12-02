@@ -8,6 +8,7 @@ import {
   run,
 } from '../utils';
 import { iteratorResource } from './utils/asyncIterable';
+import { wrapStreamCancel } from './utils/cancellation';
 import type { Deferred } from './utils/createDeferred';
 import { createDeferred } from './utils/createDeferred';
 import { makeAsyncResource, makeResource } from './utils/disposable';
@@ -149,12 +150,13 @@ interface PendingChunk {
  */
 async function* createBatchStreamProducer(
   opts: JSONLProducerOptions,
+  cancelSignal?: AbortSignal,
 ): AsyncIterable<string | typeof PING_SYM, void> {
   const { data } = opts;
   let counter = 0 as ChunkIndex;
   const placeholder = 0 as PlaceholderValue;
 
-  const mergedIterables = mergeAsyncIterables<string>();
+  const mergedIterables = mergeAsyncIterables<string>(cancelSignal);
 
   /**
    * Serializes the chunk `build` returns, then starts the promises and
@@ -359,7 +361,7 @@ async function* createBatchStreamProducer(
 
   let iterable: AsyncIterable<string | typeof PING_SYM, void> = mergedIterables;
   if (opts.pingMs) {
-    iterable = withPing(mergedIterables, opts.pingMs);
+    iterable = withPing(mergedIterables, opts.pingMs, cancelSignal);
   }
 
   for await (const value of iterable) {
@@ -371,7 +373,13 @@ async function* createBatchStreamProducer(
  * @see https://jsonlines.org/
  */
 export function jsonlStreamProducer(opts: JSONLProducerOptions) {
-  return readableStreamFrom(createBatchStreamProducer(opts))
+  // Aborted when the response body is cancelled, so the generator pipeline
+  // and its ping timer tear down immediately instead of running on.
+  const cancelController = new AbortController();
+
+  const body = readableStreamFrom(
+    createBatchStreamProducer(opts, cancelController.signal),
+  )
     .pipeThrough(
       new TransformStream({
         transform(chunk, controller) {
@@ -380,6 +388,8 @@ export function jsonlStreamProducer(opts: JSONLProducerOptions) {
       }),
     )
     .pipeThrough(new TextEncoderStream());
+
+  return wrapStreamCancel(body, cancelController);
 }
 
 class AsyncError extends Error {

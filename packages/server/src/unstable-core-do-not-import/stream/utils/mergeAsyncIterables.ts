@@ -1,3 +1,4 @@
+import { ABORTED, raceWithAbort } from './cancellation';
 import { createDeferred } from './createDeferred';
 import { makeAsyncResource } from './disposable';
 
@@ -78,7 +79,9 @@ interface MergedAsyncIterables<TYield> extends AsyncIterable<
  *
  * @template TYield The type of values yielded by the input iterables
  */
-export function mergeAsyncIterables<TYield>(): MergedAsyncIterables<TYield> {
+export function mergeAsyncIterables<TYield>(
+  signal?: AbortSignal,
+): MergedAsyncIterables<TYield> {
   let state: 'idle' | 'pending' | 'done' = 'idle';
   let flushSignal = createDeferred();
 
@@ -181,7 +184,12 @@ export function mergeAsyncIterables<TYield>(): MergedAsyncIterables<TYield> {
       // with it the last value yielded.
       let entry: (typeof buffer)[number] | null = null;
       while (iterators.size > 0) {
-        await flushSignal.promise;
+        const flushed = await raceWithAbort(flushSignal.promise, signal);
+        if (flushed === ABORTED) {
+          // The stream was cancelled: the `await using` cleanup above destroys
+          // every managed iterator instead of waiting for the next flush.
+          return;
+        }
 
         while (buffer.length > 0) {
           // oxlint-disable-next-line typescript/no-non-null-assertion

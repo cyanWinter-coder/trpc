@@ -139,8 +139,18 @@ export function httpSubscriptionLink<
             });
           },
         });
+
+        // Hold the consumer iterator so the teardown can propagate
+        // cancellation into the generator (and its EventSource/timers)
+        // instead of leaving the `for await` loop running.
+        const eventSourceIterator = eventSourceStream[Symbol.asyncIterator]();
+
         run(async () => {
-          for await (const chunk of eventSourceStream) {
+          while (true) {
+            const { value: chunk, done } = await eventSourceIterator.next();
+            if (done) {
+              break;
+            }
             switch (chunk.type) {
               case 'ping':
                 // do nothing
@@ -246,6 +256,11 @@ export function httpSubscriptionLink<
           observer.complete();
           ac.abort();
           connectionSub.unsubscribe();
+          // Propagate the cancellation to the SSE consumer generator; its
+          // disposal closes the EventSource and releases every timer.
+          void eventSourceIterator.return?.().catch(() => {
+            // the loop may already have ended through the abort path
+          });
         };
       });
     };
