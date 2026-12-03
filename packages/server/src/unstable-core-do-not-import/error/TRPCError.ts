@@ -1,3 +1,4 @@
+import { isAbortError } from '../http/abortError';
 import type { TRPC_ERROR_CODE_KEY } from '../rpc/codes';
 import { isObject } from '../utils';
 
@@ -58,8 +59,9 @@ export function getCauseFromUnknown(cause: unknown): Error | undefined {
 
 /**
  * Turns anything thrown into a `TRPCError`. A `TRPCError` is returned as
- * is; anything else becomes an `INTERNAL_SERVER_ERROR` with it as the
- * cause.
+ * is; an abort (`AbortError`, including a cross-realm one) becomes
+ * `CLIENT_CLOSED_REQUEST`; anything else becomes an
+ * `INTERNAL_SERVER_ERROR` with it as the cause.
  */
 export function getTRPCErrorFromUnknown(cause: unknown): TRPCError {
   if (cause instanceof TRPCError) {
@@ -68,6 +70,20 @@ export function getTRPCErrorFromUnknown(cause: unknown): TRPCError {
   if (cause instanceof Error && cause.name === 'TRPCError') {
     // https://github.com/trpc/trpc/pull/4848
     return cause as TRPCError;
+  }
+
+  // A cancellation (a client disconnect or a stopped subscription) is a
+  // client-closed request, not an internal failure, so the client can tell
+  // cancellation apart from an unknown error by its code.
+  if (isAbortError(cause)) {
+    const trpcError = new TRPCError({
+      code: 'CLIENT_CLOSED_REQUEST',
+      cause,
+    });
+    if (isErrorLike(cause) && cause.stack) {
+      trpcError.stack = cause.stack;
+    }
+    return trpcError;
   }
 
   const trpcError = new TRPCError({

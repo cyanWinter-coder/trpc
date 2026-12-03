@@ -3,7 +3,7 @@ import {
   isObservable,
   observableToAsyncIterable,
 } from '../../observable/observable';
-import { getErrorShape } from '../error/getErrorShape';
+import { getErrorShape, getFallbackErrorShape } from '../error/getErrorShape';
 import { getTRPCErrorFromUnknown, TRPCError } from '../error/TRPCError';
 import type { ProcedureType } from '../procedure';
 import {
@@ -11,8 +11,7 @@ import {
   type inferRouterContext,
   type inferRouterError,
 } from '../router';
-import type { TRPCErrorShape, TRPCResponse } from '../rpc';
-import { TRPC_ERROR_CODES_BY_KEY } from '../rpc';
+import type { TRPCResponse } from '../rpc';
 import { isPromise, jsonlStreamProducer } from '../stream/jsonl';
 import { sseHeaders, sseStreamProducer } from '../stream/sse';
 import { transformTRPCResponse } from '../transformer';
@@ -240,45 +239,43 @@ function initResponse<TRouter extends AnyRouter, TRequest>(initOpts: {
 }
 
 /**
- * What a streamed call gets when its error can't be formatted. It says
- * nothing about the error, which is what `errorFormatter` would have hidden,
- * and matches the Node and ws adapters' fallback.
+ * The call data `getErrorShape` needs, aligned with the `onError` info.
  */
-const fallbackErrorShape: TRPCErrorShape = {
-  code: TRPC_ERROR_CODES_BY_KEY.INTERNAL_SERVER_ERROR,
-  message: 'Internal server error',
-  data: { code: 'INTERNAL_SERVER_ERROR', httpStatus: 500 },
+type ErrorShapeCall<TRouter extends AnyRouter> = {
+  error: TRPCError;
+  type: ProcedureType | 'unknown';
+  path: string | undefined;
+  input: unknown;
+  ctx: inferRouterContext<TRouter> | undefined;
 };
 
 /**
- * `getErrorShape` for an error sent in a stream, after the headers. A
- * throwing `errorFormatter` is reported and the call gets the fallback shape,
- * so the stream goes on: the rest of a batch still answers, and an SSE
- * subscription still gets its error.
+ * `getErrorShape` with a safety net for every response path (JSON, batch
+ * JSON, JSONL and SSE, before or after the headers). A throwing
+ * `errorFormatter` is reported to `onError` as its own failure and the call
+ * gets the shared code-only fallback built from the ORIGINAL error. The
+ * fallback keeps the original tRPC code and its HTTP status, so business,
+ * unknown and cancelled errors stay distinguishable, and a formatter failure
+ * can't reject `resolveResponse` (which would let an adapter emit a generic
+ * platform 500 or leak the formatter's thrown value).
  */
-function streamedErrorShape<TRouter extends AnyRouter>(
+function errorShapeOrFallback<TRouter extends AnyRouter>(
   opts: Pick<ResolveHTTPRequestOptions<TRouter>, 'onError' | 'req' | 'router'>,
-  call: {
-    error: TRPCError;
-    type: ProcedureType | 'unknown';
-    path: string | undefined;
-    input: unknown;
-    ctx: inferRouterContext<TRouter> | undefined;
-  },
+  call: ErrorShapeCall<TRouter>,
 ): inferRouterError<TRouter> {
   try {
     return getErrorShape({ config: opts.router._def._config, ...call });
-  } catch (cause) {
+  } catch (formatterCause) {
     try {
       opts.onError?.({
         ...call,
-        error: getTRPCErrorFromUnknown(cause),
+        error: getTRPCErrorFromUnknown(formatterCause),
         req: opts.req,
       });
     } catch {
       // a throwing `onError` must not stop the fallback either
     }
-    return fallbackErrorShape;
+    return getFallbackErrorShape(call.error) as inferRouterError<TRouter>;
   }
 }
 
@@ -306,8 +303,7 @@ function caughtErrorToData<TRouter extends AnyRouter>(
     req,
   });
   const untransformedJSON = {
-    error: getErrorShape({
-      config: router._def._config,
+    error: errorShapeOrFallback(errorOpts.opts, {
       error,
       type: errorOpts.type,
       path: errorOpts.path,
@@ -568,8 +564,7 @@ export async function resolveResponse<TRouter extends AnyRouter>(
           }
           const res: TRPCResponse<unknown, inferRouterError<TRouter>> = error
             ? {
-                error: getErrorShape({
-                  config,
+                error: errorShapeOrFallback(opts, {
                   ctx: ctxManager.valueOrUndefined(),
                   error,
                   input: call!.result(),
@@ -650,7 +645,7 @@ export async function resolveResponse<TRouter extends AnyRouter>(
                 type,
               });
 
-              const shape = streamedErrorShape(opts, {
+              const shape = errorShapeOrFallback(opts, {
                 ctx: ctxManager.valueOrUndefined(),
                 error,
                 input,
@@ -783,7 +778,7 @@ export async function resolveResponse<TRouter extends AnyRouter>(
 
           if (error) {
             return {
-              error: streamedErrorShape(opts, {
+              error: errorShapeOrFallback(opts, {
                 ctx: ctxManager.valueOrUndefined(),
                 error,
                 input: call!.result(),
@@ -829,7 +824,7 @@ export async function resolveResponse<TRouter extends AnyRouter>(
 
           // no need to call `onError` here as it will be propagated through the stream itself
 
-          const shape = streamedErrorShape(opts, {
+          const shape = errorShapeOrFallback(opts, {
             ctx: ctxManager.valueOrUndefined(),
             error,
             input,
@@ -883,8 +878,7 @@ export async function resolveResponse<TRouter extends AnyRouter>(
         const call = info.calls[index]!;
         if (error) {
           return {
-            error: getErrorShape({
-              config,
+            error: errorShapeOrFallback(opts, {
               ctx: ctxManager.valueOrUndefined(),
               error,
               input: call.result(),

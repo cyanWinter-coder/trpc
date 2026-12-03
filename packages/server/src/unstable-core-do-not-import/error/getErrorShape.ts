@@ -1,7 +1,10 @@
+import { getStatusCodeFromKey } from '../http/getHTTPStatusCode';
 import type { ProcedureType } from '../procedure';
 import type { AnyRootTypes, RootConfig } from '../rootConfig';
+import type { TRPC_ERROR_CODE_KEY, TRPCErrorShape } from '../rpc';
+import { TRPC_ERROR_CODES_BY_KEY } from '../rpc';
 import { getDefaultErrorShape, getFormattedErrorShape } from './formatter';
-import type { TRPCError } from './TRPCError';
+import { getTRPCErrorFromUnknown, type TRPCError } from './TRPCError';
 
 /**
  * The shape of an error as the client gets it: from a procedure's
@@ -26,4 +29,29 @@ export function getErrorShape<TRoot extends AnyRootTypes>(opts: {
 
   const shape = getDefaultErrorShape({ error, path, isDev: config.isDev });
   return config.errorFormatter({ ...opts, shape });
+}
+
+/**
+ * The safe shape an error gets when its own shape can't be built or sent,
+ * such as when the root `errorFormatter` throws while shaping the error.
+ * It says nothing beyond the classified error's code: no message text from
+ * the error or its `cause`, no stack and no path, so a sensitive cause
+ * object can't reach the wire through it. Keeping the original code (and the
+ * HTTP status it maps to) means the client still distinguishes business
+ * errors, unknown errors and cancellations, and the HTTP status stays
+ * consistent with the tRPC code.
+ * @internal
+ */
+export function getFallbackErrorShape(
+  cause: unknown,
+): TRPCErrorShape<{ code: TRPC_ERROR_CODE_KEY; httpStatus: number }> {
+  const { code } = getTRPCErrorFromUnknown(cause);
+  return {
+    code: TRPC_ERROR_CODES_BY_KEY[code],
+    message: code,
+    data: {
+      code,
+      httpStatus: getStatusCodeFromKey(code),
+    },
+  };
 }

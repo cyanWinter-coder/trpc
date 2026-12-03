@@ -4,7 +4,7 @@ import type {
   inferProcedureErrorShape,
   Maybe,
 } from '@trpc/server/unstable-core-do-not-import';
-import { describe, expect, expectTypeOf, test } from 'vitest';
+import { describe, expect, expectTypeOf, test, vi } from 'vitest';
 import { createTRPCClient } from '../createTRPCClient';
 import { TRPCClientError } from '../TRPCClientError';
 import { localLink } from './localLink';
@@ -159,6 +159,46 @@ describe('runtime', () => {
         "path": "plain",
       }
     `);
+  });
+
+  test('a throwing root formatter degrades to the code-only shape of the original error', async () => {
+    const onError = vi.fn();
+    const throwingT = initTRPC.create({
+      isDev: false,
+      errorFormatter: () => {
+        throw new Error('formatter boom');
+      },
+    });
+    const throwingRouter = throwingT.router({
+      missing: throwingT.procedure.query(() => {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'gone' });
+      }),
+    });
+    const throwingClient = createTRPCClient<typeof throwingRouter>({
+      links: [
+        localLink({
+          router: throwingRouter,
+          createContext: async () => ({}),
+          onError,
+        }),
+      ],
+    });
+
+    const err = await waitError(
+      throwingClient.missing.query(),
+      TRPCClientError,
+    );
+
+    // the formatter failure must not swallow or replace the original code
+    expect(err.message).toBe('NOT_FOUND');
+    expect(err.data).toEqual({ code: 'NOT_FOUND', httpStatus: 404 });
+    expect(onError.mock.calls.map(([opts]) => opts.error)).toEqual([
+      expect.objectContaining({ code: 'NOT_FOUND', message: 'gone' }),
+      expect.objectContaining({
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'formatter boom',
+      }),
+    ]);
   });
 
   test("an iterable's return value survives the handler chain", async () => {

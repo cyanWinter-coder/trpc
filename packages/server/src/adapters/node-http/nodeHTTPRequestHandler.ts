@@ -15,14 +15,16 @@ import {
   transformTRPCResponse,
   type AnyRouter,
 } from '../../@trpc/server';
-import type { ResolveHTTPRequestOptionsContextFn } from '../../@trpc/server/http';
-import { resolveResponse } from '../../@trpc/server/http';
+import {
+  getHTTPStatusCodeFromError,
+  resolveResponse,
+  type ResolveHTTPRequestOptionsContextFn,
+} from '../../@trpc/server/http';
 // oxlint-disable-next-line no-restricted-imports
 import {
   getErrorShape,
+  getFallbackErrorShape,
   run,
-  TRPC_ERROR_CODES_BY_KEY,
-  type TRPCErrorShape,
 } from '../../unstable-core-do-not-import';
 import { incomingMessageToRequest } from './incomingMessageToRequest';
 import type {
@@ -31,16 +33,6 @@ import type {
   NodeHTTPResponse,
 } from './types';
 import { writeResponse } from './writeResponse';
-
-/**
- * What the client gets when its error can't be formatted. It says nothing
- * about the error, which is what `errorFormatter` would have hidden.
- */
-const fallbackErrorShape: TRPCErrorShape = {
-  code: TRPC_ERROR_CODES_BY_KEY.INTERNAL_SERVER_ERROR,
-  message: 'Internal server error',
-  data: { code: 'INTERNAL_SERVER_ERROR', httpStatus: 500 },
-};
 
 /**
  * Answers with an error response when handling a request throws.
@@ -67,8 +59,9 @@ export function internal_exceptionHandler<
           ctx: undefined,
         });
       } catch {
-        // a throwing `errorFormatter` must not stop the response
-        return fallbackErrorShape;
+        // a throwing `errorFormatter` must not stop the response: the
+        // code-only fallback keeps the error's own code and HTTP status
+        return getFallbackErrorShape(error);
       }
     });
 
@@ -91,7 +84,14 @@ export function internal_exceptionHandler<
       error: shape,
     });
 
-    res.statusCode = shape.data.httpStatus;
+    // a formatter may strip `data.httpStatus`; derive the status from the
+    // classified error code so the two never disagree
+    const httpStatus = (shape.data as { httpStatus?: unknown } | undefined)
+      ?.httpStatus;
+    res.statusCode =
+      typeof httpStatus === 'number'
+        ? httpStatus
+        : getHTTPStatusCodeFromError(error);
     res.end(JSON.stringify(transformed));
   };
 }

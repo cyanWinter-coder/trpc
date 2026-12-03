@@ -12,6 +12,7 @@ import {
 import { TRPC_ERROR_CODES_BY_KEY, type TRPCResult } from '@trpc/server/rpc';
 import {
   callProcedure,
+  getFallbackErrorShape,
   isAbortError,
   isAsyncIterable,
   iteratorResource,
@@ -155,16 +156,33 @@ export function localLink<TRouter extends AnyRouter>(
           }
           const error = getTRPCErrorFromUnknown(cause);
 
-          const shape = getTRPCErrorShape({
-            config: opts.router._def._config,
-            ctx,
-            error,
-            input,
-            path: op.path,
-            type: op.type,
-          });
+          let shape: unknown;
+          try {
+            shape = transformChunk(
+              getTRPCErrorShape({
+                config: opts.router._def._config,
+                ctx,
+                error,
+                input,
+                path: op.path,
+                type: op.type,
+              }),
+            );
+          } catch (formatterCause) {
+            // a throwing formatter (or one whose shape can't be transformed)
+            // must still reach the client as the code-only safe shape of the
+            // original error, and be reported like the HTTP adapters do
+            opts.onError?.({
+              error: getTRPCErrorFromUnknown(formatterCause),
+              type: op.type,
+              path: op.path,
+              input,
+              ctx,
+            });
+            shape = transformChunk(getFallbackErrorShape(error));
+          }
           return TRPCClientError.from(
-            { error: transformChunk(shape) },
+            { error: shape },
             { cause: cause instanceof Error ? cause : undefined },
           );
         }
